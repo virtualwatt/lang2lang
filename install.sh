@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# install.sh — install lang2lang with all dependencies.
+# install.sh — install lang2lang with all dependencies (Wayland edition).
 #
 # Usage:
-#   ./install.sh              # full install (system packages + uv + sync)
+#   ./install.sh              # full install (system packages + uv + sync + ydotool daemon)
 #   ./install.sh --no-system  # skip system packages (needs sudo)
 #   ./install.sh --no-uv      # skip uv installation
+#   ./install.sh --no-daemon  # skip ydotool daemon / udev / group setup
 #
 set -euo pipefail
 
@@ -25,12 +26,14 @@ die()   { err "$*"; exit 1; }
 # ---------- argument parsing ----------
 DO_SYSTEM=1
 DO_UV=1
+DO_DAEMON=1
 for arg in "$@"; do
     case "$arg" in
         --no-system) DO_SYSTEM=0 ;;
         --no-uv)     DO_UV=0 ;;
+        --no-daemon) DO_DAEMON=0 ;;
         -h|--help)
-            sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) die "Unknown argument: $arg" ;;
@@ -71,19 +74,13 @@ detect_pkg_family() {
 PKG_FAMILY="$(detect_pkg_family)"
 
 # ---------- check required system dependencies ----------
-REQUIRED_BINS=(gsettings gdbus xdotool)
+REQUIRED_BINS=(gsettings gdbus wl-copy wl-paste ydotool ydotoold)
 OPTIONAL_BINS=(paplay)
 
 missing_bins=()
 for b in "${REQUIRED_BINS[@]}"; do
     command -v "$b" >/dev/null 2>&1 || missing_bins+=("$b")
 done
-
-# tkinter check
-TKINTER_OK=0
-if python3 -c "import tkinter" 2>/dev/null; then
-    TKINTER_OK=1
-fi
 
 # GNOME Shell + Shyriiwook check
 check_shyriiwook() {
@@ -100,6 +97,27 @@ check_shyriiwook() {
     return 1
 }
 
+# ---------- detect ydotool version / syntax ----------
+detect_ydotool_version() {
+    # 0.1.x: no --version, prints "Unknown tool: --version"
+    # 1.x:   supports -V / --version
+    if command -v ydotool >/dev/null 2>&1; then
+        local out
+        out="$(ydotool -V 2>&1 || true)"
+        if [[ "$out" =~ ^ydotool\ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    fi
+    # fall back to package manager
+    if command -v dpkg >/dev/null 2>&1; then
+        local ver
+        ver="$(dpkg -l ydotool 2>/dev/null | awk '/^ii/ {print $3; exit}')"
+        [[ -n "$ver" ]] && { echo "$ver"; return 0; }
+    fi
+    echo "unknown"
+}
+
 # ---------- install system packages ----------
 install_system_packages() {
     info "Installing system packages (family: ${PKG_FAMILY})..."
@@ -113,27 +131,27 @@ install_system_packages() {
         debian)
             $SUDO apt-get update
             $SUDO apt-get install -y \
-                xdotool pulseaudio-utils python3-tk libglib2.0-bin \
+                wl-clipboard ydotool pulseaudio-utils libglib2.0-bin \
                 curl ca-certificates
             ;;
         fedora)
             $SUDO dnf install -y \
-                xdotool pulseaudio-utils python3-tkinter glib2 \
+                wl-clipboard ydotool pulseaudio-utils glib2 \
                 curl ca-certificates
             ;;
         arch)
             $SUDO pacman -Sy --needed --noconfirm \
-                xdotool libpulse tk glib2 \
+                wl-clipboard ydotool libpulse glib2 \
                 curl ca-certificates
             ;;
         suse)
             $SUDO zypper install -y \
-                xdotool pulseaudio-utils python3-tk libglib-2_0-0 glib2-tools \
+                wl-clipboard ydotool pulseaudio-utils glib2-tools \
                 curl ca-certificates
             ;;
         *)
             warn "Unknown distribution. Install these manually:"
-            warn "  xdotool, pulseaudio-utils (paplay), python3-tk, glib2 (gsettings/gdbus)"
+            warn "  wl-clipboard, ydotool, pulseaudio-utils (paplay), glib2 (gsettings/gdbus)"
             return 1
             ;;
     esac
@@ -141,17 +159,95 @@ install_system_packages() {
 }
 
 if [[ $DO_SYSTEM -eq 1 ]]; then
-    if [[ ${#missing_bins[@]} -gt 0 || $TKINTER_OK -eq 0 ]]; then
-        if [[ ${#missing_bins[@]} -gt 0 ]]; then
-            warn "Missing utilities: ${missing_bins[*]}"
-        fi
-        [[ $TKINTER_OK -eq 0 ]] && warn "Python tkinter module not found."
+    if [[ ${#missing_bins[@]} -gt 0 ]]; then
+        warn "Missing utilities: ${missing_bins[*]}"
         install_system_packages || warn "Automatic install failed — please install manually."
     else
         ok "System dependencies are already present."
     fi
 else
     info "Skipping system package installation (--no-system)."
+fi
+
+# ---------- ydotool daemon setup ----------
+setup_ydotool_daemon() {
+    info "Setting up ydotool daemon..."
+
+    if ! command -v ydotoold >/dev/null 2>&1; then
+        warn "ydotoold not found — skipping daemon setup. Install ydotool first."
+        return 1
+    fi
+
+    # 1. udev rule for /dev/uinput
+    local udev_rule="/etc/udev/rules.d/99-uinput.rules"
+    if [[ ! -f "$udev_rule" ]]; then
+        echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee "$udev_rule" >/dev/null
+        sudo udevadm control --reload
+        sudo udevadm trigger
+        ok "Created udev rule: $udev_rule"
+    else
+        ok "udev rule already exists: $udev_rule"
+    fi
+
+    # 2. Add user to input group
+    if id -nG "$USER" | grep -qw input; then
+        ok "User $USER is already in the 'input' group."
+    else
+        sudo usermod -aG input "$USER"
+        warn "Added $USER to the 'input' group."
+        warn "You must log out and back in for this to take effect."
+    fi
+
+    # 3. user systemd service
+    local service_dir="$HOME/.config/systemd/user"
+    local service_file="$service_dir/ydotool.service"
+    mkdir -p "$service_dir"
+    if [[ ! -f "$service_file" ]]; then
+        cat > "$service_file" <<'EOF'
+[Unit]
+Description=ydotool user daemon
+[Service]
+ExecStart=/usr/bin/ydotoold --socket-perm=0660
+Restart=always
+[Install]
+WantedBy=default.target
+EOF
+        systemctl --user daemon-reload
+        systemctl --user enable --now ydotool
+        ok "Created and started ydotool.service"
+    else
+        ok "ydotool.service already exists"
+        systemctl --user daemon-reload
+        systemctl --user restart ydotool || true
+    fi
+
+    # 4. Check daemon status
+    if systemctl --user is-active --quiet ydotool; then
+        ok "ydotoold is running."
+    else
+        warn "ydotoold is not running. Start it with: systemctl --user start ydotool"
+    fi
+
+    # 5. Check /dev/uinput permissions
+    if [[ -e /dev/uinput ]]; then
+        local perms
+        perms="$(stat -c '%A %U:%G' /dev/uinput 2>/dev/null || true)"
+        if [[ "$perms" == *"input"* ]]; then
+            ok "/dev/uinput permissions: $perms"
+        else
+            warn "/dev/uinput permissions look unusual: $perms"
+            warn "You may need to reboot or re-plug the uinput module."
+        fi
+    else
+        warn "/dev/uinput does not exist. Is the uinput module loaded?"
+        warn "Try: sudo modprobe uinput"
+    fi
+}
+
+if [[ $DO_DAEMON -eq 1 ]]; then
+    setup_ydotool_daemon || warn "ydotool daemon setup incomplete — see warnings above."
+else
+    info "Skipping ydotool daemon setup (--no-daemon)."
 fi
 
 # ---------- install uv ----------
@@ -175,7 +271,6 @@ install_uv() {
     export PATH="$HOME/.local/bin:$PATH"
 
     if ! command -v uv >/dev/null 2>&1; then
-        # try to find it in standard locations
         for p in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "/usr/local/bin/uv"; do
             if [[ -x "$p" ]]; then
                 export PATH="$(dirname "$p"):$PATH"
@@ -225,6 +320,23 @@ else
     warn "and that more than one input source is configured in GNOME."
 fi
 
+# ---------- ydotool version / syntax check ----------
+YDOTOOL_VER="$(detect_ydotool_version)"
+info "Detected ydotool version: $YDOTOOL_VER"
+case "$YDOTOOL_VER" in
+    0.1.*)
+        ok "ydotool 0.1.x detected — the script uses 'ydotool key ctrl+v' (correct)."
+        ;;
+    1.*)
+        warn "ydotool 1.x detected — the script uses 0.1.x syntax ('ctrl+v')."
+        warn "If pasting types '2442' instead of pasting, change the ydotool call in lang2lang.py to:"
+        warn "  ydotool key 29:1 47:1 47:0 29:0"
+        ;;
+    *)
+        warn "Could not determine ydotool version. If pasting types '2442', check the syntax in lang2lang.py."
+        ;;
+esac
+
 # ---------- summary ----------
 echo
 ok "Installation complete."
@@ -234,9 +346,11 @@ printf '  %s\n' "uv run python lang2lang.py --convert en"
 printf '  %s\n' "uv run python lang2lang.py --convert ru"
 printf '  %s\n' "uv run python lang2lang.py --convert ua"
 echo
-printf 'Assign hotkeys in GNOME:\n'
+printf 'Assign hotkeys in GNOME (prefer Super+Alt+<key> to avoid stuck-modifier issues):\n'
 printf '  Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts\n'
 printf 'Example command:\n'
 printf '  %s\n' "$HOME/.local/bin/uv run $SCRIPT_DIR/.venv/bin/python $SCRIPT_DIR/lang2lang.py --convert ru"
 echo
 printf 'Logs: %s\n' "/tmp/lang2lang.log"
+echo
+printf 'If this is a fresh install, log out and back in so the input group takes effect.\n'

@@ -1,5 +1,27 @@
 [project]
 name = "lang2lang"
-version = "0.1.0"
+version = "0.2.0"
+description = "One-shot converter for text typed in the wrong keyboard layout (GNOME Wayland edition)"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"
+authors = [
+    { name = "Vitalii Tkachenko" },
+]
+keywords = ["keyboard", "layout", "gnome", "wayland", "converter"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Utilities",
+]
 dependencies = []
+
+[project.scripts]
+lang2lang = "lang2lang:main"
+
+[tool.uv]
+# No third-party dependencies; the toolchain is uv itself.

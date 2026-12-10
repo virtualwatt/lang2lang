@@ -224,21 +224,33 @@ def run_once(target_lang):
         sys.exit(0)
 
     switch_layout(target_lang)
-    # threading.Event().wait(0.1)  # небольшая пауза, чтобы раскладка применилась
-
-    # orig_clipboard = get_clipboard()
-    # set_clipboard(converted)
-    #
-    # # Небольшая задержка, чтобы буфер успел обновиться
     threading.Event().wait(0.3)
-    # paste()
-    # threading.Event().wait(0.5)
-    #
-    # # Восстанавливаем буфер
-    # set_clipboard(orig_clipboard)
 
-    subprocess.run(["xdotool", "type", "--clearmodifiers", converted], check=False)
+    # Сохраняем исходное содержимое буфера обмена (опционально, но рекомендуется)
+    try:
+        orig_clip = subprocess.run(
+            ["wl-paste", "--no-newline"],
+            capture_output=True, text=True, timeout=0.5
+        ).stdout
+    except Exception:
+        orig_clip = ""
 
+    # Записываем преобразованный текст в буфер обмена
+    subprocess.run(["wl-copy", "--", converted], check=False)
+
+    # Имитируем Ctrl+V для вставки с использованием evdev-кодов
+    # 29 = KEY_LEFTCTRL, 47 = KEY_V
+    subprocess.run(
+        ["ydotool", "key", "ctrl+v"],
+        check=False
+    )
+
+    # Небольшая задержка для завершения вставки
+    threading.Event().wait(0.2)
+
+    # Восстанавливаем исходное содержимое буфера обмена (опционально)
+    if orig_clip:
+        subprocess.run(["wl-copy", "--", orig_clip], check=False)
 
 # ---------------------------------------------------------------
 # 7. main
